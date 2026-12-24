@@ -1,0 +1,189 @@
+--- a/proxy/src/control_plane/client/mock.rs
++++ b/proxy/src/control_plane/client/mock.rs
+@@ -1,3 +1,4 @@
++//! Modified for local-neon-http-proxy to share the auth connection and query access rules separately.
+ //! Mock console backend which relies on a user-provided postgres instance.
+
+ use std::io;
+@@ -8,8 +9,8 @@
+ use futures::TryFutureExt;
+ use postgres_client::config::SslMode;
+ use thiserror::Error;
++use tokio::sync::Mutex;
+ use tokio_postgres::Client;
+-use tracing::{Instrument, error, info, info_span, warn};
+
+ use crate::auth::IpPattern;
+ use crate::auth::backend::ComputeUserInfo;
+@@ -23,7 +24,7 @@
+ };
+ use crate::control_plane::messages::{EndpointRateLimitConfig, MetricsAuxInfo};
+ use crate::control_plane::{
+-    AccessBlockerFlags, AuthInfo, AuthSecret, EndpointAccessControl, NodeInfo, RoleAccessControl,
++    AccessBlockerFlags, AuthSecret, EndpointAccessControl, NodeInfo, RoleAccessControl,
+ };
+ use crate::intern::RoleNameInt;
+ use crate::scram;
+@@ -51,6 +52,7 @@
+ #[derive(Clone)]
+ pub struct MockControlPlane {
+     endpoint: ApiUrl,
++    auth: Arc<Mutex<Option<Arc<Client>>>>,
+     ip_allowlist_check_enabled: bool,
+ }
+
+@@ -58,6 +60,7 @@
+     pub fn new(endpoint: ApiUrl, ip_allowlist_check_enabled: bool) -> Self {
+         Self {
+             endpoint,
++            auth: Arc::default(),
+             ip_allowlist_check_enabled,
+         }
+     }
+@@ -66,72 +69,18 @@
+         self.endpoint.as_str()
+     }
+
+-    async fn do_get_auth_info(
+-        &self,
+-        endpoint: &EndpointId,
+-        role: &RoleName,
+-    ) -> Result<AuthInfo, GetAuthInfoError> {
+-        let (secret, allowed_ips) = async {
+-            // Perhaps we could persist this connection, but then we'd have to
+-            // write more code for reopening it if it got closed, which doesn't
+-            // seem worth it.
+-            let (client, connection) =
+-                tokio_postgres::connect(self.endpoint.as_str(), tokio_postgres::NoTls).await?;
+-
+-            tokio::spawn(connection);
+-
+-            let secret = if let Some(entry) = get_execute_postgres_query(
+-                &client,
+-                "select rolpassword from pg_catalog.pg_authid where rolname = $1",
+-                &[&role.as_str()],
+-                "rolpassword",
+-            )
+-            .await?
+-            {
+-                info!("got a secret: {entry}"); // safe since it's not a prod scenario
+-                scram::ServerSecret::parse(&entry).map(AuthSecret::Scram)
+-            } else {
+-                warn!("user '{role}' does not exist");
+-                None
+-            };
+-
+-            let allowed_ips = if self.ip_allowlist_check_enabled {
+-                match get_execute_postgres_query(
+-                    &client,
+-                    "select allowed_ips from neon_control_plane.endpoints where endpoint_id = $1",
+-                    &[&endpoint.as_str()],
+-                    "allowed_ips",
+-                )
+-                .await?
+-                {
+-                    Some(s) => {
+-                        info!("got allowed_ips: {s}");
+-                        s.split(',')
+-                            .map(|s| {
+-                                IpPattern::from_str(s).expect("mocked ip pattern should be correct")
+-                            })
+-                            .collect()
+-                    }
+-                    None => vec![],
+-                }
+-            } else {
+-                vec![]
+-            };
+-
+-            Ok((secret, allowed_ips))
++    // Reuse only the connection. Each request reads current access rules and credentials.
++    async fn auth_client(&self) -> Result<Arc<Client>, GetAuthInfoError> {
++        let mut slot = self.auth.lock().await;
++        if let Some(client) = slot.as_ref().filter(|c| !c.is_closed()) {
++            return Ok(Arc::clone(client));
+         }
+-        .inspect_err(|e: &GetAuthInfoError| tracing::error!("{e}"))
+-        .instrument(info_span!("postgres", url = self.endpoint.as_str()))
+-        .await?;
+-        Ok(AuthInfo {
+-            secret,
+-            allowed_ips,
+-            allowed_vpc_endpoint_ids: vec![],
+-            project_id: None,
+-            account_id: None,
+-            access_blocker_flags: AccessBlockerFlags::default(),
+-            rate_limits: EndpointRateLimitConfig::default(),
+-        })
++        let (client, connection) =
++            tokio_postgres::connect(self.endpoint.as_str(), tokio_postgres::NoTls).await?;
++        tokio::spawn(connection);
++        let client = Arc::new(client);
++        *slot = Some(Arc::clone(&client));
++        Ok(client)
+     }
+
+     async fn do_get_endpoint_jwks(
+@@ -227,27 +176,51 @@
+         &self,
+         _ctx: &RequestContext,
+         endpoint: &EndpointId,
+-        role: &RoleName,
++        _role: &RoleName,
+     ) -> Result<EndpointAccessControl, GetAuthInfoError> {
+-        let info = self.do_get_auth_info(endpoint, role).await?;
++        let mut allowed_ips = Vec::new();
++        if self.ip_allowlist_check_enabled {
++            let client = self.auth_client().await?;
++            if let Some(list) = get_execute_postgres_query(
++                &client,
++                "select allowed_ips from neon_control_plane.endpoints where endpoint_id = $1",
++                &[&endpoint.as_str()],
++                "allowed_ips",
++            )
++            .await?
++            {
++                for ip in list.split(',') {
++                    allowed_ips.push(IpPattern::from_str(ip).map_err(|_| {
++                        ControlPlaneError::from(io::Error::other("invalid endpoint IP pattern"))
++                    })?);
++                }
++            }
++        }
+         Ok(EndpointAccessControl {
+-            allowed_ips: Arc::new(info.allowed_ips),
+-            allowed_vpce: Arc::new(info.allowed_vpc_endpoint_ids),
+-            flags: info.access_blocker_flags,
+-            rate_limits: info.rate_limits,
++            allowed_ips: Arc::new(allowed_ips),
++            allowed_vpce: Arc::default(),
++            flags: AccessBlockerFlags::default(),
++            rate_limits: EndpointRateLimitConfig::default(),
+         })
+     }
+
+     async fn get_role_access_control(
+         &self,
+         _ctx: &RequestContext,
+-        endpoint: &EndpointId,
++        _endpoint: &EndpointId,
+         role: &RoleName,
+     ) -> Result<RoleAccessControl, GetAuthInfoError> {
+-        let info = self.do_get_auth_info(endpoint, role).await?;
+-        Ok(RoleAccessControl {
+-            secret: info.secret,
+-        })
++        let client = self.auth_client().await?;
++        let secret = get_execute_postgres_query(
++            &client,
++            "select rolpassword from pg_catalog.pg_authid where rolname = $1 and rolcanlogin and (rolvaliduntil is null or rolvaliduntil > now())",
++            &[&role.as_str()],
++            "rolpassword",
++        )
++        .await?
++        .and_then(|entry| scram::ServerSecret::parse(&entry))
++        .map(AuthSecret::Scram);
++        Ok(RoleAccessControl { secret })
+     }
+
+     async fn get_endpoint_jwks(

@@ -10,10 +10,26 @@ The proxy uses [localtest.me](https://readme.localtest.me/) to configure the TLS
 includes a small [Caddy](https://caddyserver.com/) reverse proxy to setup the upstream connection
 via HTTPS so the local code does not need to trust the self-signed certificate of the Neon Proxy.
 
+## What this fork changes
+
+This fork of [TimoWilhelm/local-neon-http-proxy](https://github.com/TimoWilhelm/local-neon-http-proxy)
+builds Neon in release mode. The `testing` feature supplies the local Postgres authentication backend.
+The [patch](docker/neon-proxy/auth-client.patch) shares a Postgres connection for authentication
+queries. Each request still reads the current endpoint rules and checks the current role password.
+A closed connection is replaced on the next lookup. A request in flight during a disconnect may fail.
+
+Use only with an isolated local database and disposable credentials. The proxy needs access to
+`pg_authid`. The local HTTP and WebSocket listeners carry unencrypted traffic.
+
+For bursty test workloads, set `ENDPOINT_RPS_LIMIT` on the proxy service to a value such as
+`1000@1s` to override Neon's endpoint rate limit. Leave it unset to use Neon's defaults.
+This setting is independent of Postgres `max_connections`. To request HTTP connection pooling,
+send the `Neon-Pool-Opt-In: true` header with each SQL request.
+
 ## Usage
 
-The latest version is hosted on the GitHub Container Registry and can be pulled from
-`ghcr.io/timowilhelm/local-neon-http-proxy:main`.
+The publishing workflow targets GitHub Container Registry at
+`ghcr.io/vlaem/local-neon-http-proxy:main`.
 
 ### Local setup
 
@@ -24,11 +40,10 @@ is to use a `docker-compose.yml` file that starts a PostgreSQL database and the 
 services:
   postgres:
     image: postgres:15
-    command: '-d 1' # set debug-level
     volumes:
       - db_data:/var/lib/postgresql/data
     ports:
-      - '5432:5432'
+      - '127.0.0.1:5432:5432'
     environment:
       - POSTGRES_USER=postgres
       - POSTGRES_PASSWORD=postgres
@@ -40,11 +55,11 @@ services:
       retries: 5
 
   neon-proxy:
-    image: ghcr.io/timowilhelm/local-neon-http-proxy:main
+    image: ghcr.io/vlaem/local-neon-http-proxy:main
     environment:
       - PG_CONNECTION_STRING=postgres://postgres:postgres@postgres:5432/main
     ports:
-      - '4444:4444'
+      - '127.0.0.1:4444:4444'
     depends_on:
       postgres:
         condition: service_healthy
@@ -112,7 +127,11 @@ await pool.end();
 ## Developing
 
 1. Clone this repository
-2. Run `docker-compose up` to start the PostgreSQL database and the neon http proxy (building the
+2. Run `docker compose up --build` to start the PostgreSQL database and the neon http proxy (building the
    Docker image for the first time might take a while)
-3. Run `npm install` to install the dependencies
+3. Run `npm ci` to install the dependencies
 4. Run `npm test` to run the sample to validate the connection to the database works
+
+With the example Compose stack running, use Node.js 22 or later to run
+`node --test auth.test.mjs`. It creates a temporary login, rotates its password,
+disables login and removes the role. Use a disposable database.
