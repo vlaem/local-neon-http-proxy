@@ -2,7 +2,7 @@
 
 ARG NEON_RELEASE_TAG=release-proxy-8853
 
-FROM rust:bookworm AS rust-builder
+FROM rust:1.88.0-bookworm AS rust-builder
 ARG NEON_RELEASE_TAG
 
 ARG DEBIAN_FRONTEND=noninteractive
@@ -21,7 +21,8 @@ RUN \
 # get and build the proxy
 RUN git clone --depth=1 --branch $NEON_RELEASE_TAG https://github.com/neondatabase/neon.git
 WORKDIR /neon
-RUN cargo build --bin proxy --features "testing"
+# The local Postgres auth backend requires testing even in an optimized build.
+RUN CARGO_PROFILE_RELEASE_DEBUG=false cargo build --locked --release -p proxy --bin proxy --features testing
 
 
 FROM debian:bookworm-slim
@@ -63,7 +64,7 @@ RUN openssl req -new -x509 \
   -addext "subjectAltName = DNS:*.localtest.me"
 
 # copy the proxy binary
-COPY --from=rust-builder /neon/target/debug/proxy ./neon-proxy
+COPY --from=rust-builder /neon/target/release/proxy ./neon-proxy
 
 COPY ./Caddyfile Caddyfile
 COPY ./start.sh start.sh
